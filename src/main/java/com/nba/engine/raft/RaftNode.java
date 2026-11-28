@@ -80,6 +80,10 @@ public class RaftNode {
         resetElectionTimer();
     }
 
+    public synchronized long getCommitIndex() {
+    return commitIndex;
+}
+
     private synchronized void resetElectionTimer() {
         if (role == RaftRole.LEADER) {
             return;
@@ -272,40 +276,157 @@ public class RaftNode {
     }
 
     public synchronized AppendResponse handleAppendEntries(AppendRequest request) {
-        if (request.getTerm() < currentTerm) {
-            return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
-        }
-
-        // A valid leader for this term or a newer one. Record contact first,
-        // so the lease covers this heartbeat.
-        lastLeaderContactMillis = System.currentTimeMillis();
-
-        if (request.getTerm() > currentTerm) {
-            updateTerm(request.getTerm());
-        }
-
-        if (role != RaftRole.FOLLOWER) {
-            System.out.println(nodeId + " demoted by leader " + request.getLeaderId() + " in term " + request.getTerm());
-        }
-
-        role = RaftRole.FOLLOWER;
-        leaderId = request.getLeaderId();
-
-        if (heartbeatTask != null) {
-            heartbeatTask.cancel(false);
-            heartbeatTask = null;
-        }
-
-        // Reset the election timer on every valid leader message,
-        // before any log checks.
-        resetElectionTimer();
-
-        if (request.getPrevLogIndex() != 0 || !request.getEntriesList().isEmpty()) {
-            return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
-        }
-
-        return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(true).build();
+    // 1. Reject stale leaders.
+    if (request.getTerm() < currentTerm) {
+        return AppendResponse.newBuilder()
+                .setTerm(currentTerm)
+                .setSuccess(false)
+                .build();
     }
+
+    // 2. Record valid leader contact.
+    lastLeaderContactMillis = System.currentTimeMillis();
+
+    if (request.getTerm() > currentTerm) {
+        updateTerm(request.getTerm());
+    }
+
+    // A candidate or former leader must become a follower.
+    if (role != RaftRole.FOLLOWER) {
+        System.out.println(
+                nodeId + " demoted by leader " + request.getLeaderId()
+                        + " in term " + request.getTerm()
+        );
+    }
+
+    role = RaftRole.FOLLOWER;
+    leaderId = request.getLeaderId();
+
+    if (heartbeatTask != null) {
+        heartbeatTask.cancel(false);
+        heartbeatTask = null;
+    }
+
+    resetElectionTimer();
+
+    try {
+        // 3. Validate previous log index.
+        long prevIndex = request.getPrevLogIndex();
+        long prevTerm = request.getPrevLogTerm();
+
+        if (prevIndex < 0) {
+            return AppendResponse.newBuilder()
+                    .setTerm(currentTerm)
+                    .setSuccess(false)
+                    .setConflictIndex(1)
+                    .setConflictTerm(0)
+                    .build();
+        }
+
+        if (prevIndex > raftLog.lastIndex()) {
+            return AppendResponse.newBuilder()
+                    .setTerm(currentTerm)
+                    .setSuccess(false)
+                    .setConflictIndex(raftLog.lastIndex() + 1)
+                    .setConflictTerm(0)
+                    .build();
+        }
+
+        // 4. Validate previous log term.
+        if (prevIndex > 0 && raftLog.termAt(prevIndex) != prevTerm) {
+            long conflictTerm = raftLog.termAt(prevIndex);
+            long conflictIndex = prevIndex;
+
+            while (conflictIndex > 1 && raftLog.termAt(conflictIndex - 1) == conflictTerm) {
+                conflictIndex--;
+            }
+
+            return AppendResponse.newBuilder()
+                    .setTerm(currentTerm)
+                    .setSuccess(false)
+                    .setConflictIndex(conflictIndex)
+                    .setConflictTerm(conflictTerm)
+                    .build();
+        }
+
+
+        // 5. Validate incoming entries before modifying the WAL.
+        long expectedIndex = prevIndex + 1;
+
+        for (var entry : request.getEntriesList()) {
+            if (entry.getIndex() != expectedIndex) {
+                return AppendResponse.newBuilder()
+                        .setTerm(currentTerm)
+                        .setSuccess(false)
+                        .build();
+            }
+
+            if (entry.getTerm() <= 0 || entry.getTerm() > request.getTerm()) {
+                return AppendResponse.newBuilder()
+                        .setTerm(currentTerm)
+                        .setSuccess(false)
+                        .build();
+            }
+
+            expectedIndex++;
+        }
+
+        // 6. Append new entries and resolve conflicts.
+        boolean conflictFound = false;
+
+        for (var entry : request.getEntriesList()) {
+            long index = entry.getIndex();
+
+            if (!conflictFound && index <= raftLog.lastIndex()) {
+                var existing = raftLog.getEntry(index);
+
+                if (existing.isEmpty()) {
+                    return AppendResponse.newBuilder()
+                            .setTerm(currentTerm)
+                            .setSuccess(false)
+                            .build();
+                }
+
+                // Same index and term means this entry is already present.
+                if (existing.get().getTerm() == entry.getTerm()) {
+                    continue;
+                }
+
+                // Different terms: remove this entry and everything after it.
+                raftLog.truncateSuffix(index);
+                conflictFound = true;
+            }
+
+            // Append the new entry to persistent storage.
+            raftLog.append(entry);
+        }
+
+        // 7. Advance commit index based on the leader's commit index.
+        long newCommitIndex = Math.min(
+                request.getLeaderCommit(),
+                raftLog.lastIndex()
+        );
+
+        if (newCommitIndex > commitIndex) {
+            commitIndex = newCommitIndex;
+        }
+
+        return AppendResponse.newBuilder()
+                .setTerm(currentTerm)
+                .setSuccess(true)
+                .build();
+
+    } catch (IOException e) {
+        System.err.println(
+                nodeId + " failed to process AppendEntries: " + e.getMessage()
+        );
+
+        return AppendResponse.newBuilder()
+                .setTerm(currentTerm)
+                .setSuccess(false)
+                .build();
+    }
+}
 
     private void becomeLeader() {
         if (role != RaftRole.CANDIDATE) {
