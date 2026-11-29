@@ -117,9 +117,7 @@ class LeaderReplicationTest {
         assertNotNull(leaderId, "no leader elected");
         RaftNode leader = nodes.get(leaderId);
 
-        awaitTrue(() -> nodes.values().stream()
-                .allMatch(n -> n.getCurrentTerm() == leader.getCurrentTerm()),
-            2_000, "cluster did not stabilize on term");
+        awaitTrue(() -> nodes.values().stream().allMatch(n -> n.getCurrentTerm() == leader.getCurrentTerm()), 2_000, "cluster did not stabilize on term");
 
         List<String> followers = IDS.stream().filter(id -> !id.equals(leaderId)).toList();
         String followerA = followers.get(0);
@@ -138,7 +136,7 @@ class LeaderReplicationTest {
 
         assertTrue(leader.getCommitIndex() < index, "entry committed with only the leader holding it (commitIndex=" + leader.getCommitIndex() + ", index=" + index + ")");
         assertEquals(0, leader.stats("game-1", 23).points(), "uncommitted event was applied to stats");
-        assertEquals(0, logs.get(followerA).lastIndex(), followerA + " received an entry while isolated");
+        assertTrue(logs.get(followerA).lastIndex() < index, followerA + " received the uncommitted entry while isolated");
         assertEquals(RaftRole.LEADER, leader.getRole(), "leader stepped down while isolated");
         assertEquals(termBefore, leader.getCurrentTerm(), "term changed while leader was isolated from majority");
 
@@ -147,7 +145,7 @@ class LeaderReplicationTest {
         awaitTrue(() -> leader.getCommitIndex() >= index, 3_000, "entry did not commit after " + followerA + " returned");
 
         assertTrue(logs.get(followerA).lastIndex() >= index, followerA + " did not receive the entry after returning");
-        assertEquals(0, logs.get(followerB).lastIndex(), followerB + " is still isolated but received an entry");
+        assertTrue(logs.get(followerB).lastIndex() < index, followerB + " is still isolated but received the entry");
         assertEquals(2, leader.stats("game-1", 23).points(), "committed event was not applied to stats");
     }
 

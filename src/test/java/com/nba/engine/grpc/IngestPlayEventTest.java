@@ -64,7 +64,7 @@ class IngestPlayEventTest {
         service.ingestPlayEvent(event("e1"), capture);
 
         assertTrue(capture.value.getAccepted(), "leader rejected a valid event");
-        assertEquals(1, capture.value.getLogIndex());
+        assertEquals(2, capture.value.getLogIndex());
         assertEquals("node-1", capture.value.getLeaderHint());
         assertEquals(2, node.stats("game-1", 23).points(),"accepted event was not applied");
     }

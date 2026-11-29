@@ -422,10 +422,21 @@ public class RaftNode {
         if (electionTask != null) {
             electionTask.cancel(false);
         }
+        long noopIndex = lastLogIndex() + 1;
 
         for (PeerClient peer : peers) {
-            nextIndex.put(peer.getPeerAddress(), lastLogIndex() + 1);
+            nextIndex.put(peer.getPeerAddress(), noopIndex);
             matchIndex.put(peer.getPeerAddress(), 0L);
+        }
+
+        try {
+            raftLog.append(LogEntry.newBuilder().setTerm(currentTerm).setIndex(noopIndex).build());
+        } catch (IOException e) {
+            System.out.println(nodeId + " could not append leader no-op: " + e.getMessage());
+            role = RaftRole.FOLLOWER;
+            leaderId = null;
+            resetElectionTimer();
+            return;
         }
 
         System.out.println(nodeId + " became LEADER for term " + currentTerm);
