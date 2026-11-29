@@ -18,7 +18,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import com.nba.engine.grpc.LogEntry;
 import com.nba.engine.grpc.PlayEvent;
 
-
 public class RaftNode {
 
     private static final int LEADER_LEASE_MS = 400;
@@ -48,11 +47,8 @@ public class RaftNode {
     private ScheduledFuture<?> electionTask;
     private ScheduledFuture<?> heartbeatTask;
 
-    // Peers that granted a vote in the current real election.
-    // A Set makes counting idempotent a duplicate reply can't raise the count.
     private final Set<String> votesGranted = new HashSet<>();
 
-    // Pre-vote state. electionRound identifies one election attempt, so replies from an older attempt are ignored.
     private long electionRound = 0;
     private int preVotesReceived = 0;
     private long commitIndex = 0;
@@ -62,9 +58,10 @@ public class RaftNode {
     private final PlayerStatsStateMachine stateMachine = new PlayerStatsStateMachine();
     private record Replication(PeerClient peer, AppendRequest request, long term, long lastSent) {}
 
-    public record IngestResult(boolean accepted, long index, String leaderHint) {}
-
+    public record IngestResult(boolean accepted, long index, long term, String leaderHint) {}
     private long lastLeaderContactMillis = 0;
+
+    public enum CommitStatus { COMMITTED, PENDING, SUPERSEDED }
 
     public RaftNode(String nodeId, List<PeerClient> peers, RaftStateStore stateStore, RaftLog raftLog) 
     throws IOException {
@@ -110,8 +107,6 @@ public class RaftNode {
         electionTask = scheduler.schedule( this::startElection, timeoutMs, TimeUnit.MILLISECONDS);
     }
 
-    // Pre-vote phase
-
     private void startElection() {
         final long round;
         final long proposedTerm;
@@ -121,8 +116,6 @@ public class RaftNode {
                 return;
             }
 
-            // The timer fired just as a leader's heartbeat arrived.
-            // Don't start an election while the leader is still active.
             if (heardFromLeaderRecently()) {
                 resetElectionTimer();
                 return;
@@ -156,8 +149,6 @@ public class RaftNode {
                     return;
                 }
 
-                // Ignore replies from an older round, a round that already
-                // became a real election, or a term we've moved past.
                 if (round != electionRound || role == RaftRole.LEADER || proposedTerm != currentTerm + 1 || !response.getVoteGranted()) {
                     return;
                 }
@@ -203,8 +194,6 @@ public class RaftNode {
             rpcExecutor.execute(() -> requestVoteFromPeer(peer, electionTerm));
         }
     }
-
-    // ---------- Real vote phase ----------
 
     private void requestVoteFromPeer(PeerClient peer, long electionTerm) {
         VoteRequest request = buildVoteRequest(electionTerm);
@@ -367,17 +356,11 @@ public class RaftNode {
 
         for (var entry : request.getEntriesList()) {
             if (entry.getIndex() != expectedIndex) {
-                return AppendResponse.newBuilder()
-                        .setTerm(currentTerm)
-                        .setSuccess(false)
-                        .build();
+                return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
             }
 
             if (entry.getTerm() <= 0 || entry.getTerm() > request.getTerm()) {
-                return AppendResponse.newBuilder()
-                        .setTerm(currentTerm)
-                        .setSuccess(false)
-                        .build();
+                return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
             }
 
             expectedIndex++;
@@ -393,10 +376,7 @@ public class RaftNode {
                 var existing = raftLog.getEntry(index);
 
                 if (existing.isEmpty()) {
-                    return AppendResponse.newBuilder()
-                            .setTerm(currentTerm)
-                            .setSuccess(false)
-                            .build();
+                    return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
                 }
 
                 // Same index and term means this entry is already present.
@@ -422,20 +402,12 @@ public class RaftNode {
             applyCommitted();
         }
 
-        return AppendResponse.newBuilder()
-                .setTerm(currentTerm)
-                .setSuccess(true)
-                .build();
+        return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(true).build();
 
     } catch (IOException e) {
-        System.err.println(
-                nodeId + " failed to process AppendEntries: " + e.getMessage()
-        );
+        System.err.println(nodeId + " failed to process AppendEntries: " + e.getMessage());
 
-        return AppendResponse.newBuilder()
-                .setTerm(currentTerm)
-                .setSuccess(false)
-                .build();
+        return AppendResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
     }
 }
 
@@ -521,22 +493,18 @@ public class RaftNode {
                 if (response.getSuccess()) {
                     matchIndex.merge(key, r.lastSent(), Math::max);
                     nextIndex.put(key, matchIndex.get(key) + 1);
-
                     advanceCommitIndex();
                     applyCommitted();
                 } else {
                     // Jump back to the follower's conflict point, but always move
                     // strictly backward so the retry loop makes progress.
                     long next = nextIndex.get(key);
-                    long hint = response.getConflictIndex() > 0
-                            ? response.getConflictIndex()
-                            : next - 1;
+                    long hint = response.getConflictIndex() > 0 ? response.getConflictIndex() : next - 1;
                     nextIndex.put(key, Math.max(1, Math.min(hint, next - 1)));
                 }
             }
         } catch (Exception e) {
-            System.out.println(nodeId + " replication to "
-                    + r.peer().getPeerAddress() + " failed: " + e.getMessage());
+            System.out.println(nodeId + " replication to " + r.peer().getPeerAddress() + " failed: " + e.getMessage());
         } finally {
             heartbeatInFlight.get(r.peer()).set(false);
         }
@@ -548,7 +516,7 @@ public class RaftNode {
                 break;
             }
 
-            int replicas = 1; // the leader itself
+            int replicas = 1;
             for (PeerClient peer : peers) {
                 if (matchIndex.getOrDefault(peer.getPeerAddress(), 0L) >= n) {
                     replicas++;
@@ -565,30 +533,36 @@ public class RaftNode {
     private void applyCommitted() throws IOException {
         while (lastApplied < commitIndex) {
             lastApplied++;
-            LogEntry entry = raftLog.getEntry(lastApplied).orElseThrow(
-                    () -> new IllegalStateException("Committed index missing: " + lastApplied));
+            LogEntry entry = raftLog.getEntry(lastApplied).orElseThrow(() -> new IllegalStateException("Committed index missing: " + lastApplied));
             stateMachine.apply(entry);
         }
     }
 
+
     public synchronized IngestResult ingest(PlayEvent event) throws IOException {
-    if (role != RaftRole.LEADER) {
-        return new IngestResult(false, 0, leaderId);
+        if (role != RaftRole.LEADER) {
+            return new IngestResult(false, 0, currentTerm, leaderId);
+        }
+
+        long index = raftLog.lastIndex() + 1;
+
+        raftLog.append(LogEntry.newBuilder().setTerm(currentTerm).setIndex(index).setEvent(event).build());
+
+        advanceCommitIndex();
+        applyCommitted();
+
+        return new IngestResult(true, index, currentTerm, nodeId);
     }
-
-    long index = raftLog.lastIndex() + 1;
-
-    raftLog.append(LogEntry.newBuilder()
-            .setTerm(currentTerm)
-            .setIndex(index)
-            .setEvent(event)
-            .build());
-
-    return new IngestResult(true, index, nodeId);
-}
 
     public synchronized PlayerStatsStateMachine.Line stats(String gameId, int playerId) {
         return stateMachine.get(gameId, playerId);
+    }
+
+    public synchronized Optional<PlayerStatsStateMachine.Line> leaderStats(String gameId, int playerId) {
+        if (role != RaftRole.LEADER) {
+            return Optional.empty();
+        }
+        return Optional.of(stateMachine.get(gameId, playerId));
     }
 
     private synchronized void stepDown(long newTerm) {
@@ -656,6 +630,21 @@ public class RaftNode {
         return request.getLastLogIndex() >= localLastIndex;
     }
 
+    public synchronized CommitStatus status(long index, long term) throws IOException {
+        if (commitIndex >= index) {
+            if (raftLog.termAt(index) == term) {
+                return CommitStatus.COMMITTED;
+            }
+            else {
+                return CommitStatus.SUPERSEDED;
+            }
+        }
+        if (role != RaftRole.LEADER || currentTerm != term) {
+            return CommitStatus.SUPERSEDED;
+        }
+        return CommitStatus.PENDING;
+    }
+
     private boolean heardFromLeaderRecently() {
         return System.currentTimeMillis() - lastLeaderContactMillis < LEADER_LEASE_MS;
     }
@@ -677,7 +666,12 @@ public class RaftNode {
     }
 
     public synchronized Optional<Long> leaderTermIfLeader() {
-        return role == RaftRole.LEADER ? Optional.of(currentTerm) : Optional.empty();
+        if (role == RaftRole.LEADER) {
+            return Optional.of(currentTerm);
+        }
+        else {
+            return Optional.empty();
+        }
     }
 
     public void shutdown() {

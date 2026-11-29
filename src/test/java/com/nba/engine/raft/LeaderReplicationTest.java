@@ -29,7 +29,6 @@ class LeaderReplicationTest {
     private final Map<String, RaftNode> nodes = new HashMap<>();
     private final Map<String, RaftLog> logs = new HashMap<>();
 
-    // Node IDs whose links are cut. A call fails if either end is in this set.
     private final Set<String> isolated = ConcurrentHashMap.newKeySet();
 
     static class Peer extends PeerClient {
@@ -94,23 +93,20 @@ class LeaderReplicationTest {
         assertTrue(first.accepted(), "leader rejected ingest");
         final long firstIndex = first.index();
 
-        awaitTrue(() -> leader.getCommitIndex() >= firstIndex,
-                3_000, "event e1 never committed");
+        awaitTrue(() -> leader.getCommitIndex() >= firstIndex, 3_000, "event e1 never committed");
 
-        long holders = logs.values().stream()
-                .filter(log -> log.lastIndex() >= firstIndex)
-                .count();
-        assertTrue(holders >= 2,
-                "committed event stored on only " + holders + " node(s)");
+        long holders = logs.values().stream().filter(log -> log.lastIndex() >= firstIndex).count();
 
-        // A client retry of the same event is logged again but applied once.
+        assertTrue(holders >= 2, "committed event stored on only " + holders + " node(s)");
+
         RaftNode.IngestResult retry = leader.ingest(event("e1"));
+
         assertTrue(retry.accepted(), "leader rejected retry");
         final long retryIndex = retry.index();
 
-        awaitTrue(() -> leader.getCommitIndex() >= retryIndex,3_000, "retry of e1 never committed");
+        awaitTrue(() -> leader.getCommitIndex() >= retryIndex, 3_000, "retry of e1 never committed");
 
-        assertEquals(2, leader.stats("game-1", 23).points(),"event e1 was applied more than once");
+        assertEquals(2, leader.stats("game-1", 23).points(), "event e1 was applied more than once");
     }
 
     @Test
@@ -121,13 +117,16 @@ class LeaderReplicationTest {
         assertNotNull(leaderId, "no leader elected");
         RaftNode leader = nodes.get(leaderId);
 
+        awaitTrue(() -> nodes.values().stream()
+                .allMatch(n -> n.getCurrentTerm() == leader.getCurrentTerm()),
+            2_000, "cluster did not stabilize on term");
+
         List<String> followers = IDS.stream().filter(id -> !id.equals(leaderId)).toList();
         String followerA = followers.get(0);
         String followerB = followers.get(1);
 
         long termBefore = leader.getCurrentTerm();
 
-        // Cut both followers off. The leader alone is 1 of 3 replicas.
         isolated.add(followerA);
         isolated.add(followerB);
 
@@ -135,28 +134,20 @@ class LeaderReplicationTest {
         assertTrue(result.accepted(), "leader rejected ingest");
         final long index = result.index();
 
-        // Give replication several rounds to prove the entry is not committed.
         Thread.sleep(1_000);
 
         assertTrue(leader.getCommitIndex() < index, "entry committed with only the leader holding it (commitIndex=" + leader.getCommitIndex() + ", index=" + index + ")");
-       
         assertEquals(0, leader.stats("game-1", 23).points(), "uncommitted event was applied to stats");
-      
         assertEquals(0, logs.get(followerA).lastIndex(), followerA + " received an entry while isolated");
-        
         assertEquals(RaftRole.LEADER, leader.getRole(), "leader stepped down while isolated");
-        
-        assertEquals(termBefore, leader.getCurrentTerm(),"term changed while leader was isolated from majority");
+        assertEquals(termBefore, leader.getCurrentTerm(), "term changed while leader was isolated from majority");
 
-        // Restore one follower. Two of three replicas now hold the entry.
         isolated.remove(followerA);
 
         awaitTrue(() -> leader.getCommitIndex() >= index, 3_000, "entry did not commit after " + followerA + " returned");
 
         assertTrue(logs.get(followerA).lastIndex() >= index, followerA + " did not receive the entry after returning");
-       
         assertEquals(0, logs.get(followerB).lastIndex(), followerB + " is still isolated but received an entry");
-        
         assertEquals(2, leader.stats("game-1", 23).points(), "committed event was not applied to stats");
     }
 
@@ -178,8 +169,7 @@ class LeaderReplicationTest {
 
         for (String id : IDS) {
             RaftLog log = new RaftLog(tempDir.resolve(id + ".wal"));
-            RaftStateStore store = new RaftStateStore(
-                    tempDir.resolve(id + ".properties").toString());
+            RaftStateStore store = new RaftStateStore(tempDir.resolve(id + ".properties").toString());
 
             logs.put(id, log);
             nodes.put(id, new RaftNode(id, new ArrayList<PeerClient>(peersById.get(id)), store, log));
