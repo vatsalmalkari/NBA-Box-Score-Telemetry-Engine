@@ -26,6 +26,7 @@ enum EventType {
   POINTS_SCORED = 1;
   REBOUND = 2;
   ASSIST = 3;
+  GAME_END = 4;
 }
 
 // A client-submitted NBA event

@@ -4,14 +4,17 @@ import com.nba.engine.grpc.EventType;
 import com.nba.engine.grpc.LogEntry;
 import com.nba.engine.grpc.PlayEvent;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
-
 public class PlayerStatsStateMachine {
 
     public record Line(int points, int rebounds, int assists) {}
+
+    public record PlayerLine(int playerId, int points, int rebounds, int assists) {}
 
     private record PlayerKey(String gameId, int playerId) {}
 
@@ -24,17 +27,18 @@ public class PlayerStatsStateMachine {
     private final Map<PlayerKey, Totals> totals = new HashMap<>();
 
     // Event IDs already counted. Makes client retries idempotent.
-    // Grows without bound; bound it per game once games are flushed.
     private final Set<String> appliedEventIds = new HashSet<>();
+
+    // Games whose GAME_END event has been committed.
+    private final Set<String> finishedGames = new HashSet<>();
 
     public void apply(LogEntry entry) {
         if (!entry.hasEvent()) {
-            return; // no-op entry carries no stats
+            return; 
         }
 
         PlayEvent event = entry.getEvent();
 
-        // Validation is deterministic, so every node skips the same entries.
         if (event.getEventId().isBlank() || event.getValue() < 0) {
             System.out.println("Skipped invalid event at index " + entry.getIndex());
             return;
@@ -46,7 +50,12 @@ public class PlayerStatsStateMachine {
         }
 
         if (!appliedEventIds.add(event.getEventId())) {
-            return; // duplicate retry, already counted
+            return; 
+        }
+
+        if (event.getEventType() == EventType.GAME_END) {
+            finishedGames.add(event.getGameId());
+            return;
         }
 
         Totals t = totals.computeIfAbsent(
@@ -57,17 +66,33 @@ public class PlayerStatsStateMachine {
             case POINTS_SCORED -> t.points += event.getValue();
             case REBOUND -> t.rebounds += event.getValue();
             case ASSIST -> t.assists += event.getValue();
-            default -> {}
+            default -> { }
         }
     }
 
     public Line get(String gameId, int playerId) {
         Totals t = totals.get(new PlayerKey(gameId, playerId));
-        if (t == null) {
+        if(t == null) {
             return new Line(0, 0, 0);
         }
-        else {
+        else{
             return new Line(t.points, t.rebounds, t.assists);
         }
+    }
+
+    public Set<String> finishedGames() {
+        return new HashSet<>(finishedGames);
+    }
+
+    public List<PlayerLine> snapshot(String gameId) {
+        List<PlayerLine> rows = new ArrayList<>();
+        for (Map.Entry<PlayerKey, Totals> e : totals.entrySet()) {
+            if (e.getKey().gameId().equals(gameId)) {
+                Totals t = e.getValue();
+                rows.add(new PlayerLine(e.getKey().playerId(), t.points, t.rebounds, t.assists));
+            }
+        }
+        rows.sort((a, b) -> Integer.compare(a.playerId(), b.playerId()));
+        return rows;
     }
 }

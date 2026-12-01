@@ -17,6 +17,8 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import com.nba.engine.grpc.LogEntry;
 import com.nba.engine.grpc.PlayEvent;
+import com.nba.engine.raft.GameStatsSink;
+
 
 public class RaftNode {
 
@@ -48,6 +50,8 @@ public class RaftNode {
     private ScheduledFuture<?> heartbeatTask;
 
     private final Set<String> votesGranted = new HashSet<>();
+    private volatile GameStatsSink gameStatsSink;
+
 
     private long electionRound = 0;
     private int preVotesReceived = 0;
@@ -62,6 +66,11 @@ public class RaftNode {
     private long lastLeaderContactMillis = 0;
 
     public enum CommitStatus { COMMITTED, PENDING, SUPERSEDED }
+
+    private final Set<String> flushedGames = new HashSet<>();
+    private final Set<String> flushing = new HashSet<>();
+
+    private record PendingFlush(String gameId, List<PlayerStatsStateMachine.PlayerLine> rows) {}
 
     public RaftNode(String nodeId, List<PeerClient> peers, RaftStateStore stateStore, RaftLog raftLog) 
     throws IOException {
@@ -86,6 +95,9 @@ public class RaftNode {
     }
 
     public synchronized void start() {
+        if (gameStatsSink != null) {
+            scheduler.scheduleAtFixedRate(this::flushFinishedGames, 1, 1, TimeUnit.SECONDS);
+        }
         resetElectionTimer();
     }
 
@@ -639,6 +651,49 @@ public class RaftNode {
         }
 
         return request.getLastLogIndex() >= localLastIndex;
+    }
+
+    public void setGameStatsSink(GameStatsSink sink) {
+    this.gameStatsSink = sink;
+}
+
+    private void flushFinishedGames() {
+        List<PendingFlush> work = new ArrayList<>();
+
+        synchronized (this) {
+            if (role != RaftRole.LEADER) {
+                return;
+            }
+
+            for (String gameId : stateMachine.finishedGames()) {
+                if (flushedGames.contains(gameId) || flushing.contains(gameId)) {
+                    continue;
+                }
+                flushing.add(gameId);
+                work.add(new PendingFlush(gameId, stateMachine.snapshot(gameId)));
+            }
+        }
+
+        for (PendingFlush p : work) {
+            rpcExecutor.execute(() -> writeGame(p));
+        }
+    }
+
+    private void writeGame(PendingFlush p) {
+        boolean ok = false;
+        try {
+            gameStatsSink.upsertGame(p.gameId(), p.rows());
+            ok = true;
+        } catch (Exception e) {
+            System.out.println(nodeId + " flush failed for " + p.gameId() + ": " + e.getMessage());
+        } finally {
+            synchronized (this) {
+                flushing.remove(p.gameId());
+                if (ok) {
+                    flushedGames.add(p.gameId());
+                }
+            }
+        }
     }
 
     public synchronized CommitStatus status(long index, long term) throws IOException {
