@@ -17,7 +17,6 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import com.nba.engine.grpc.LogEntry;
 import com.nba.engine.grpc.PlayEvent;
-import com.nba.engine.raft.GameStatsSink;
 
 
 public class RaftNode {
