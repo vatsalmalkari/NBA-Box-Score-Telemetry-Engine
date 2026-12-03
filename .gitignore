@@ -19,3 +19,6 @@ terraform.rc
 # JetBrains IDEs (IntelliJ, RustRover, PyCharm, etc.)
 .idea/
 *.iml
+infra/.terraform/
+infra/*.tfstate*
+infra/.terraform.lock.hcl
