@@ -1,4 +1,4 @@
-```markdown
+
 # Distributed Live NBA Box-Score & Telemetry Engine
 
 A distributed NBA telemetry engine built from scratch in Java 21 using gRPC, Protocol Buffers, and a custom Raft consensus implementation. A three-node cluster elects a leader, replicates live play-by-play events to a majority before committing them, and maintains per-player statistics in an in-memory state machine. When a game ends, finalized box scores are written to PostgreSQL with an idempotent upsert. Docker Compose runs the local cluster, and the same stack has been deployed and verified on a single Azure VM.
@@ -143,7 +143,6 @@ nba-telemetry-raft-engine/
 └── README.md
 ```
 
----
 
 ## Configuration
 
